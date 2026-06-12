@@ -67,6 +67,9 @@ class ContinuousBatchingNeuronScheduler(NeuronScheduler):
     def __init__(self, *args, **kwargs) -> None:
         # Initialize NeuronScheduler
         super().__init__(*args, **kwargs)
+        # tails-mpt (Phase 1C): count of consecutive steps a partial prefill batch has been held
+        # back waiting for more requests to fill a full NEURON_MAX_PROMPT_BATCH_SIZE batch.
+        self._prefill_wait_ticks = 0
 
     def schedule(self) -> "SchedulerOutput":
         """This override adds constraints and then delegates most of the work
@@ -81,15 +84,41 @@ class ContinuousBatchingNeuronScheduler(NeuronScheduler):
         while self.waiting:
             self.holdback_queue.append(self.waiting.popleft())
 
-        # Check if new requests can be scheduled.
-        while self.holdback_queue:
-            if self.can_schedule(self.holdback_queue[0]):
-                # Add request to the waiting queue
-                self.waiting.append(self.holdback_queue.popleft())
-            else:
-                # Otherwise, we simply stop here so that the scheduler
-                # can work with the batch we have
-                break
+        # tails-mpt (Phase 1C): only emit a prefill batch once it is FULL
+        # (NEURON_MAX_PROMPT_BATCH_SIZE requests). The Qwen3-VL batched-prefill graph
+        # (ctx_batch_size>1, NxDI patch 0004) is only fed correctly when `modeling.forward` sees
+        # input_ids[B,seq] (B real requests co-scheduled); a PARTIAL prefill (b<B) takes the
+        # batch-1 path and then _forward_with_pad pads only the text args -> vision args stay
+        # batch-1 -> input_shape_map mismatch -> EngineCore dies. So when there aren't yet enough
+        # queued prefills to fill a batch, hold them ALL back this step (decodes still proceed)
+        # and wait for more — bounded by NEURON_PREFILL_BATCH_WAIT_TICKS so a genuinely-lone
+        # request isn't starved forever (it is then released as a partial batch; until Layer-2
+        # partial padding lands that still fails, so drive benchmarks with a multiple of B).
+        # Default wait ticks = 0 preserves upstream behaviour when the env var is unset.
+        import os
+        max_prompt_batch_size = int(os.environ.get("NEURON_MAX_PROMPT_BATCH_SIZE", "1"))
+        wait_budget = int(os.environ.get("NEURON_PREFILL_BATCH_WAIT_TICKS", "0"))
+        enough_for_full_batch = len(self.holdback_queue) >= max_prompt_batch_size
+        if (
+            max_prompt_batch_size > 1
+            and wait_budget > 0
+            and len(self.holdback_queue) > 0
+            and not enough_for_full_batch
+            and self._prefill_wait_ticks < wait_budget
+        ):
+            # Not enough to fill a prefill batch yet: hold everything back, idle prefill this step.
+            self._prefill_wait_ticks += 1
+        else:
+            self._prefill_wait_ticks = 0
+            # Check if new requests can be scheduled.
+            while self.holdback_queue:
+                if self.can_schedule(self.holdback_queue[0]):
+                    # Add request to the waiting queue
+                    self.waiting.append(self.holdback_queue.popleft())
+                else:
+                    # Otherwise, we simply stop here so that the scheduler
+                    # can work with the batch we have
+                    break
 
         # Schedule Prefill and Decode separately
         if len(self.waiting) > 0:
