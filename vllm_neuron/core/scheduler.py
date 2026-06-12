@@ -116,7 +116,13 @@ class ContinuousBatchingNeuronScheduler(NeuronScheduler):
         return outputs
 
     def can_schedule(self, request) -> bool:
-        max_prompt_batch_size = 1
+        # PATCH (tails-mpt): allow batched prefill. Upstream hardcodes 1, serializing the
+        # expensive vision-encode+prefill phase and capping VLM throughput far below GPU
+        # continuous-batching numbers. Env-gated; default 1 preserves upstream behaviour.
+        # Effective only when the model is COMPILED with ctx_batch_size>1 AND the vision encoder
+        # supports batch>1 (see patches/ NxDI vision batch). Ref: results/ISL-OSL-and-gap-analysis.md
+        import os
+        max_prompt_batch_size = int(os.environ.get("NEURON_MAX_PROMPT_BATCH_SIZE", "1"))
         _max_context_len = self.max_model_len
 
         # running and waiting queues are both empty -> start new batch
